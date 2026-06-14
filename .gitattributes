@@ -1,0 +1,4 @@
+# Normalize all text files to LF (required for shell scripts on OpenWrt).
+* text=auto eol=lf
+*.png binary
+*.jpg binary

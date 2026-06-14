@@ -1,0 +1,224 @@
+#!/bin/sh
+# podkop-sub — update podkop's vless links from a subscription (Happ-style JSON).
+#
+# Fetches a subscription (an array of Happ/xray JSON profiles), expands every
+# vless outbound into a vless:// link, drops excluded profiles, prepends the
+# mandatory "manual" links, writes the result into
+# podkop.<section>.<link_option>, then reloads podkop.
+#
+# Configuration is read from uci /etc/config/podkop_sub.
+#
+# Subcommands:
+#   gen     — print the generated links (debug, changes nothing)
+#   list    — JSON: subscription profiles + an "excluded" flag (for the UI)
+#   update  — write links quickly, then apply (reload) in the background
+#   result  — JSON result of the background apply (pending/applied/rolledback)
+#   status  — JSON: current number of links in the section
+#   restore — restore podkop config from the last backup
+#
+# IMPORTANT: on a fetch error / empty response / 0 generated links the existing
+# podkop configuration is NOT touched (no wiping).
+
+CFG="podkop_sub"
+TMP="/tmp/podkop-sub.json"
+BACKUP_DIR="/etc/podkop-sub"
+BACKUP="$BACKUP_DIR/podkop.full.bak"   # full backup of /etc/config/podkop
+RESULT="/tmp/podkop-sub.result.json"   # background-apply result (for the UI)
+
+# /lib/functions.sh is not "set -u"-clean — do not enable set -u, but guard it.
+IPKG_INSTROOT="${IPKG_INSTROOT:-}"
+. /lib/functions.sh
+
+# ── jq: link generation. Input is the array of profiles. $ex is the array of
+# exclude substrings. A profile is skipped if its remarks (case-insensitive)
+# contains any of the substrings.
+GEN='
+def excluded($r): any($ex[]; . as $e | ($r|ascii_downcase) | contains($e|ascii_downcase));
+.[]
+| (.remarks // "") as $rem
+| select( ($ex|length)==0 or (excluded($rem)|not) )
+| .outbounds[]?
+| select(.protocol=="vless")
+| . as $o
+| ($o.settings.vnext[0]) as $v
+| ($v.users[0]) as $u
+| ($o.streamSettings // {}) as $s
+| ($s.network // "tcp") as $net
+| ($s.security // "") as $sec
+| ($s.realitySettings // {}) as $r
+| ($rem + " (" + ($o.tag // "proxy") + ")") as $name
+| ( [ "type=\($net)",
+      (if $sec != "" then "security=\($sec)" else empty end),
+      "encryption=none",
+      (if ($u.flow // "") != "" then "flow=\($u.flow)" else empty end),
+      (if ($r.fingerprint // "") != "" then "fp=\($r.fingerprint)" else empty end),
+      (if ($r.publicKey  // "") != "" then "pbk=\($r.publicKey)" else empty end),
+      (if ($r.serverName // "") != "" then "sni=\($r.serverName)" else empty end),
+      (if ($r.shortId    // "") != "" then "sid=\($r.shortId)" else empty end),
+      (if $net=="grpc" then "serviceName=\($s.grpcSettings.serviceName // "grpc")" else empty end)
+    ] | join("&") ) as $q
+| "vless://\($u.id)@\($v.address):\($v.port)?\($q)#\($name|@uri)"
+'
+
+# ── jq: profile list + excluded flag + node count (for the UI)
+LIST='
+def excluded($r): any($ex[]; . as $e | ($r|ascii_downcase) | contains($e|ascii_downcase));
+{ ok:true,
+  profiles:
+    ( [ .[] | { rem: (.remarks // ""),
+                n: ([ .outbounds[]? | select(.protocol=="vless") ] | length) } ]
+      | group_by(.rem)
+      | map({ name: .[0].rem, nodes: (map(.n)|add), excluded: excluded(.[0].rem) }) )
+}
+'
+
+err() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+
+get_url()     { uci -q get "$CFG.config.sub_url"; }
+get_target()  { t="$(uci -q get "$CFG.config.target")"; [ -n "$t" ] && echo "$t" || echo "main"; }
+# podkop option to write the links into. podkop 0.7.x reads urltest_proxy_links.
+get_linkopt() { o="$(uci -q get "$CFG.config.link_option")"; [ -n "$o" ] && echo "$o" || echo "urltest_proxy_links"; }
+# User-Agent for the subscription request (some panels require a Happ-style UA).
+get_ua()      { u="$(uci -q get "$CFG.config.user_agent")"; [ -n "$u" ] && echo "$u" || echo "Happ/2.16.2/Windows"; }
+
+# uci list -> JSON array (preserving spaces/special chars in values)
+list_to_json() { # $1 = option name
+  _acc=""
+  _cb() { _acc="$_acc$1
+"; }
+  config_load "$CFG"
+  config_list_foreach config "$1" _cb
+  printf '%s' "$_acc" | jq -R -s 'split("\n") | map(select(length>0))'
+}
+
+excludes_json() { list_to_json exclude; }
+
+# one link per line (manual links)
+manual_links() {
+  _acc=""
+  _cb() { _acc="$_acc$1
+"; }
+  config_load "$CFG"
+  config_list_foreach config manual_link _cb
+  printf '%s' "$_acc"
+}
+
+fetch() {
+  url="$(get_url)"; [ -n "$url" ] || err "subscription URL is not set"
+  wget -q -O "$TMP" --timeout=25 --no-check-certificate -U "$(get_ua)" "$url" \
+    || err "failed to download the subscription"
+  [ -s "$TMP" ] || err "empty subscription response"
+  jq -e 'type=="array" and length>0' "$TMP" >/dev/null 2>&1 \
+    || err "response does not look like a subscription (expected a JSON array)"
+}
+
+cmd_gen() {
+  fetch
+  ex="$(excludes_json)"
+  jq -r --argjson ex "$ex" "$GEN" "$TMP"
+}
+
+cmd_list() {
+  fetch
+  ex="$(excludes_json)"
+  jq -c --argjson ex "$ex" "$LIST" "$TMP"
+}
+
+# restore /etc/config/podkop from the full backup and reload
+restore_backup() {
+  [ -s "$BACKUP" ] || return 1
+  cp "$BACKUP" /etc/config/podkop || return 1
+  podkop reload >/dev/null 2>&1
+  return 0
+}
+
+# is the current sing-box config valid and is sing-box running?
+sing_box_ok() {
+  cfg="$(uci -q get podkop.settings.config_path)"; [ -n "$cfg" ] || cfg="/etc/sing-box/config.json"
+  if command -v sing-box >/dev/null 2>&1 && [ -f "$cfg" ]; then
+    sing-box check -c "$cfg" >/dev/null 2>&1 || return 1
+  fi
+  pgrep -f sing-box >/dev/null 2>&1 || return 1
+  return 0
+}
+
+cmd_update() {
+  target="$(get_target)"
+  linkopt="$(get_linkopt)"
+  fetch
+  ex="$(excludes_json)"
+  jq -r --argjson ex "$ex" "$GEN" "$TMP" > /tmp/podkop-sub.sub.lst
+  cnt="$(grep -c '^vless://' /tmp/podkop-sub.sub.lst)"
+  [ "$cnt" -gt 0 ] || err "the subscription produced no links — config left untouched"
+
+  manual_links > /tmp/podkop-sub.man.lst
+  mcnt="$(grep -c '^vless://' /tmp/podkop-sub.man.lst)"
+
+  # FULL backup of the config file (for rollback)
+  mkdir -p "$BACKUP_DIR"
+  cp /etc/config/podkop "$BACKUP" 2>/dev/null
+
+  # apply: manual links first (always present), then the subscription links.
+  # Read from a file (not a pipe) so the loop runs in the main shell.
+  uci -q delete "podkop.$target.$linkopt" 2>/dev/null
+  while IFS= read -r l; do
+    [ -n "$l" ] && uci add_list "podkop.$target.$linkopt=$l"
+  done < /tmp/podkop-sub.man.lst
+  while IFS= read -r l; do
+    [ -n "$l" ] && uci add_list "podkop.$target.$linkopt=$l"
+  done < /tmp/podkop-sub.sub.lst
+  uci commit podkop
+
+  total=$((cnt + mcnt))
+  # Move the heavy part (podkop reload + check + rollback) to the BACKGROUND so
+  # the UI's HTTP request does not hang until sing-box restarts (XHR timeout).
+  printf '{"pending":true,"from_sub":%s,"manual":%s,"total":%s}\n' "$cnt" "$mcnt" "$total" > "$RESULT"
+  setsid /usr/bin/podkop-sub _apply "$cnt" "$mcnt" "$total" >/dev/null 2>&1 &
+
+  printf '{"ok":true,"applying":true,"from_sub":%s,"manual":%s,"total":%s,"section":"%s"}\n' \
+    "$cnt" "$mcnt" "$total" "$target"
+}
+
+# Background part: reload podkop, validate sing-box, auto-rollback on failure.
+# The result is written to $RESULT and polled by the UI via the result command.
+cmd_apply() {
+  cnt="$1"; mcnt="$2"; total="$3"
+  podkop reload >/dev/null 2>&1
+  sleep 3
+  if sing_box_ok; then
+    printf '{"ok":true,"applied":true,"from_sub":%s,"manual":%s,"total":%s}\n' \
+      "$cnt" "$mcnt" "$total" > "$RESULT"
+  else
+    restore_backup
+    printf '{"ok":false,"rolledback":true,"error":"sing-box rejected the new links — rolled back automatically"}\n' > "$RESULT"
+  fi
+}
+
+cmd_result() {
+  if [ -f "$RESULT" ]; then cat "$RESULT"; else printf '{"idle":true}\n'; fi
+}
+
+cmd_status() {
+  target="$(get_target)"
+  linkopt="$(get_linkopt)"
+  n="$(uci -q get "podkop.$target.$linkopt" | grep -o 'vless://' | wc -l | tr -d ' ')"
+  [ -n "$n" ] || n=0
+  has_bak=false; [ -s "$BACKUP" ] && has_bak=true
+  printf '{"ok":true,"section":"%s","count":%s,"has_backup":%s}\n' "$target" "$n" "$has_bak"
+}
+
+cmd_restore() {
+  restore_backup || err "no backup, or restore failed"
+  printf '{"ok":true,"restored":true}\n'
+}
+
+case "${1:-}" in
+  gen)     cmd_gen ;;
+  list)    cmd_list ;;
+  update)  cmd_update ;;
+  _apply)  cmd_apply "$2" "$3" "$4" ;;
+  result)  cmd_result ;;
+  status)  cmd_status ;;
+  restore) cmd_restore ;;
+  *) echo "usage: podkop-sub {gen|list|update|result|status|restore}" >&2; exit 2 ;;
+esac

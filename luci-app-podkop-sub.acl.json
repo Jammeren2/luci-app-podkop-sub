@@ -1,0 +1,14 @@
+{
+  "luci-app-podkop-sub": {
+    "description": "Podkop subscription updater: UCI + run podkop-sub",
+    "read": {
+      "file": {
+        "/usr/bin/podkop-sub": [ "exec" ]
+      },
+      "uci": [ "podkop_sub", "podkop" ]
+    },
+    "write": {
+      "uci": [ "podkop_sub" ]
+    }
+  }
+}
