@@ -2,19 +2,24 @@
 
 **English** · [Русский](README.ru.md) · [中文](README.zh.md) · [فارسی](README.fa.md) · [Español](README.es.md)
 
-A small **OpenWrt / LuCI** app that adds a **Services → Podkop Subscription** page with a button that pulls `vless://` links from a subscription and writes them into [**podkop**](https://github.com/itdoginfo/podkop) (MAIN section, `urltest` mode).
+A small **OpenWrt / LuCI** app that adds a **Services → Podkop Subscription** page with a button that pulls proxy links from a subscription and writes them into [**podkop**](https://github.com/itdoginfo/podkop) (MAIN section, `urltest` mode).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform: OpenWrt](https://img.shields.io/badge/platform-OpenWrt-blue.svg)
 
 ## What it is / what it's for
 
-podkop stores its proxy nodes as a static list of `vless://` links. If your VPN
+podkop stores its proxy nodes as a static list of proxy links. If your VPN
 provider gives you a **subscription** (a URL that returns the current set of
 nodes), keeping podkop in sync by hand is tedious. This app does it in one click:
 
-- fetches the subscription (Happ-style JSON: an array of xray/sing-box profiles),
-- expands every `vless` outbound into a `vless://` link,
+- fetches the subscription — both formats are auto-detected:
+  - **Happ-style JSON** (an array of xray/sing-box profiles), each `vless`
+    outbound expanded into a `vless://` link, **or**
+  - a **base64-encoded / plain links list** (e.g. `https://happ.wschat.ru/s/Name`)
+    — a newline-separated list of proxy links;
+- keeps every link podkop can parse: `vless`, `ss`, `trojan`, `hysteria2`/`hy2`,
+  `socks4`/`4a`/`5`,
 - skips profiles you don't want (by name substring),
 - always keeps your own **mandatory manual links**,
 - writes the result into podkop and reloads it.
@@ -39,10 +44,11 @@ in your browser).
 
 - [podkop](https://github.com/itdoginfo/podkop) (tested with **v0.7.19**), in
   `urltest` mode on the section you target (default: `main`).
-- `jq`, `wget` (with TLS) — present on most modern OpenWrt builds; install jq
-  with `opkg update && opkg install jq` if missing.
-- A subscription that returns **Happ-style JSON** (an array of profiles, each
-  with an `outbounds` array containing `vless` entries).
+- `jq`, `wget` (with TLS), `awk`, `base64` — present on most modern OpenWrt
+  builds; install jq with `opkg update && opkg install jq` if missing.
+- A subscription that returns either **Happ-style JSON** (an array of profiles,
+  each with an `outbounds` array containing `vless` entries) **or** a
+  **base64-encoded / plain newline-separated list** of proxy links.
 
 ## Quick install
 
@@ -76,8 +82,9 @@ Everything is editable on the page, or in `/etc/config/podkop_sub`:
 ## How it works
 
 ```
-Browser ──► podkop-sub update ──► fetch subscription ──► jq: build vless:// links
-                                                          │  (drop excluded, prepend manual)
+Browser ──► podkop-sub update ──► fetch subscription ──► detect format ──► build links
+                                              (JSON → jq │ base64/plain → awk)
+                                              │  (drop excluded, prepend manual)
                                   uci set <target>.<link_option> ──► uci commit ──► podkop reload
 ```
 

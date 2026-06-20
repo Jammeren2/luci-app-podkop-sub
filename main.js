@@ -12,7 +12,7 @@ var LANG_KEY = 'podkop_sub_lang';
 var I18N = {
 	en: {
 		page_title: 'Podkop: update from subscription',
-		page_desc: 'Fetches vless:// links from a subscription and writes them into the podkop MAIN section (urltest mode). Manual links are always added first. The existing list is overwritten only on a successful fetch.',
+		page_desc: 'Fetches proxy links from a subscription (Happ-style JSON, or a base64/plain links list such as https://happ.wschat.ru/s/Name) and writes them into the podkop MAIN section (urltest mode). vless, ss, trojan and hysteria2 are supported. Manual links are always added first. The existing list is overwritten only on a successful fetch.',
 		language: 'Language',
 		sub_url: 'Subscription URL',
 		manual_links: 'Manual links (one per line)',
@@ -47,7 +47,7 @@ var I18N = {
 	},
 	ru: {
 		page_title: 'Podkop: обновление по подписке',
-		page_desc: 'Загружает vless://-ссылки из подписки и записывает их в секцию MAIN podkop (режим urltest). Ручные ссылки всегда добавляются первыми. Существующий список перезаписывается только при успешной загрузке.',
+		page_desc: 'Загружает прокси-ссылки из подписки (Happ-формат JSON или base64/обычный список ссылок, например https://happ.wschat.ru/s/Name) и записывает их в секцию MAIN podkop (режим urltest). Поддерживаются vless, ss, trojan и hysteria2. Ручные ссылки всегда добавляются первыми. Существующий список перезаписывается только при успешной загрузке.',
 		language: 'Язык',
 		sub_url: 'Ссылка на подписку',
 		manual_links: 'Ручные ссылки (по одной в строке)',

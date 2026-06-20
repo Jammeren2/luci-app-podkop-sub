@@ -2,19 +2,24 @@
 
 [English](README.md) · **Русский** · [中文](README.zh.md) · [فارسی](README.fa.md) · [Español](README.es.md)
 
-Небольшое приложение для **OpenWrt / LuCI**, которое добавляет страницу **Services → Podkop Subscription** (Сервисы → Подписка Podkop) с кнопкой, забирающей `vless://`-ссылки из подписки и записывающей их в [**podkop**](https://github.com/itdoginfo/podkop) (секция MAIN, режим `urltest`).
+Небольшое приложение для **OpenWrt / LuCI**, которое добавляет страницу **Services → Podkop Subscription** (Сервисы → Подписка Podkop) с кнопкой, забирающей прокси-ссылки из подписки и записывающей их в [**podkop**](https://github.com/itdoginfo/podkop) (секция MAIN, режим `urltest`).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform: OpenWrt](https://img.shields.io/badge/platform-OpenWrt-blue.svg)
 
 ## Что это и зачем нужно
 
-podkop хранит свои прокси-узлы в виде статического списка `vless://`-ссылок. Если ваш
+podkop хранит свои прокси-узлы в виде статического списка прокси-ссылок. Если ваш
 VPN-провайдер выдаёт вам **подписку** (URL, который возвращает актуальный набор
 узлов), поддерживать podkop в актуальном состоянии вручную утомительно. Это приложение делает всё в один клик:
 
-- забирает подписку (JSON в стиле Happ: массив профилей xray/sing-box),
-- разворачивает каждый исходящий (outbound) `vless` в `vless://`-ссылку,
+- забирает подписку — оба формата определяются автоматически:
+  - **JSON в стиле Happ** (массив профилей xray/sing-box), каждый исходящий
+    (outbound) `vless` разворачивается в `vless://`-ссылку, **или**
+  - **base64-список или обычный список ссылок** (например,
+    `https://happ.wschat.ru/s/Name`) — прокси-ссылки, по одной в строке;
+- сохраняет все ссылки, которые podkop умеет разбирать: `vless`, `ss`, `trojan`,
+  `hysteria2`/`hy2`, `socks4`/`4a`/`5`,
 - пропускает нежелательные профили (по подстроке имени),
 - всегда сохраняет ваши собственные **обязательные ручные ссылки**,
 - записывает результат в podkop и перезагружает его.
@@ -39,10 +44,11 @@ VPN-провайдер выдаёт вам **подписку** (URL, котор
 
 - [podkop](https://github.com/itdoginfo/podkop) (протестировано с **v0.7.19**), в
   режиме `urltest` на той секции, в которую вы пишете (по умолчанию: `main`).
-- `jq`, `wget` (с TLS) — присутствуют в большинстве современных сборок OpenWrt; установите jq
-  командой `opkg update && opkg install jq`, если он отсутствует.
-- Подписка, возвращающая **JSON в стиле Happ** (массив профилей, каждый
-  с массивом `outbounds`, содержащим записи `vless`).
+- `jq`, `wget` (с TLS), `awk`, `base64` — присутствуют в большинстве современных
+  сборок OpenWrt; установите jq командой `opkg update && opkg install jq`, если он отсутствует.
+- Подписка, возвращающая либо **JSON в стиле Happ** (массив профилей, каждый
+  с массивом `outbounds`, содержащим записи `vless`), либо **base64-список или
+  обычный список прокси-ссылок** (по одной в строке).
 
 ## Быстрая установка
 
@@ -76,8 +82,9 @@ podkop**.
 ## Как это работает
 
 ```
-Browser ──► podkop-sub update ──► fetch subscription ──► jq: build vless:// links
-                                                          │  (drop excluded, prepend manual)
+Browser ──► podkop-sub update ──► fetch subscription ──► detect format ──► build links
+                                              (JSON → jq │ base64/plain → awk)
+                                              │  (drop excluded, prepend manual)
                                   uci set <target>.<link_option> ──► uci commit ──► podkop reload
 ```
 

@@ -1,10 +1,15 @@
 #!/bin/sh
-# podkop-sub — update podkop's vless links from a subscription (Happ-style JSON).
+# podkop-sub — update podkop's proxy links from a subscription.
 #
-# Fetches a subscription (an array of Happ/xray JSON profiles), expands every
-# vless outbound into a vless:// link, drops excluded profiles, prepends the
-# mandatory "manual" links, writes the result into
-# podkop.<section>.<link_option>, then reloads podkop.
+# Supports two subscription formats, auto-detected:
+#   * Happ-style JSON — an array of xray/sing-box profiles; every vless outbound
+#     is expanded into a vless:// link.
+#   * Plain list — a base64-encoded (or already-decoded) newline-separated list
+#     of proxy links (e.g. https://happ.wschat.ru/s/Router). All schemes podkop
+#     can parse are kept: vless, ss, trojan, hysteria2/hy2, socks4/4a/5.
+#
+# Drops excluded profiles, prepends the mandatory "manual" links, writes the
+# result into podkop.<section>.<link_option>, then reloads podkop.
 #
 # Configuration is read from uci /etc/config/podkop_sub.
 #
@@ -20,10 +25,20 @@
 # podkop configuration is NOT touched (no wiping).
 
 CFG="podkop_sub"
-TMP="/tmp/podkop-sub.json"
+TMP="/tmp/podkop-sub.raw"              # raw downloaded subscription body
+LINKS="/tmp/podkop-sub.links"          # decoded links, one per line (plain format)
+EXTMP="/tmp/podkop-sub.excl.lst"       # exclude patterns, one per line (plain format)
 BACKUP_DIR="/etc/podkop-sub"
 BACKUP="$BACKUP_DIR/podkop.full.bak"   # full backup of /etc/config/podkop
 RESULT="/tmp/podkop-sub.result.json"   # background-apply result (for the UI)
+
+# Subscription format detected by fetch(): "json" (Happ-style array) or
+# "plain" (base64-encoded or raw newline-separated proxy links).
+FORMAT=""
+
+# Proxy schemes podkop (sing-box) can actually parse. Anything else is dropped so
+# a single unsupported link can't make sing-box reject the whole config.
+SCHEME_RE='^(vless|ss|trojan|hysteria2|hy2|socks4|socks4a|socks5)://'
 
 # /lib/functions.sh is not "set -u"-clean — do not enable set -u, but guard it.
 IPKG_INSTROOT="${IPKG_INSTROOT:-}"
@@ -72,6 +87,79 @@ def excluded($r): any($ex[]; . as $e | ($r|ascii_downcase) | contains($e|ascii_d
 }
 '
 
+# ── awk: plain-subscription link generator. Invoked as
+#   awk -v exfile="$EXTMP" "$PLAIN_GEN" "$EXTMP" "$LINKS"
+# First file ($EXTMP) = exclude patterns (one per line), second ($LINKS) = decoded
+# links (one per line). The exclude file is told apart by FILENAME==exfile rather
+# than the FNR==NR idiom, which silently misfires when $EXTMP is empty (the common
+# "no excludes" case) and would swallow every link. A link is dropped if its scheme
+# is unsupported or if its #fragment name (URL-decoded) contains any exclude
+# substring (ASCII-case-insensitive, like jq ascii_downcase).
+#
+# urldecode() emits raw bytes via sprintf("%c", …) so percent-encoded UTF-8
+# (Cyrillic, emoji) is reconstructed correctly — busybox jq has no regex and
+# busybox printf does not honour \xHH, so awk byte emission is the portable way.
+PLAIN_GEN='
+function urldecode(s,   n,a,i,h,hi,lo,hex,out){
+  hex="0123456789abcdef"; n=split(s,a,"%"); out=a[1];
+  for(i=2;i<=n;i++){
+    h=tolower(substr(a[i],1,2));
+    hi=index(hex,substr(h,1,1))-1; lo=index(hex,substr(h,2,1))-1;
+    if(length(h)==2 && hi>=0 && lo>=0 && (hi*16+lo)!=0) out=out sprintf("%c",hi*16+lo) substr(a[i],3);
+    else out=out "%" a[i];
+  }
+  return out;
+}
+FILENAME==exfile { e=$0; sub(/\r$/,"",e); if(e!=""){ ex[++nex]=tolower(e); } next; }
+{
+  link=$0; sub(/\r$/,"",link);
+  if(link=="") next;
+  if(link !~ /^(vless|ss|trojan|hysteria2|hy2|socks4|socks4a|socks5):\/\//) next;
+  hp=index(link,"#"); frag=(hp>0)?substr(link,hp+1):"";
+  lname=tolower(urldecode(frag));
+  for(i=1;i<=nex;i++){ if(ex[i]!="" && index(lname,ex[i])>0) next; }
+  print link;
+}
+'
+
+# ── awk: plain-subscription profile list (same JSON shape as the jq LIST).
+# Groups links by their URL-decoded #fragment name, counts nodes per name, and
+# flags the group excluded if any exclude substring matches.
+PLAIN_LIST='
+function urldecode(s,   n,a,i,h,hi,lo,hex,out){
+  hex="0123456789abcdef"; n=split(s,a,"%"); out=a[1];
+  for(i=2;i<=n;i++){
+    h=tolower(substr(a[i],1,2));
+    hi=index(hex,substr(h,1,1))-1; lo=index(hex,substr(h,2,1))-1;
+    if(length(h)==2 && hi>=0 && lo>=0 && (hi*16+lo)!=0) out=out sprintf("%c",hi*16+lo) substr(a[i],3);
+    else out=out "%" a[i];
+  }
+  return out;
+}
+function jesc(s){ gsub(/\\/,"\\\\",s); gsub(/"/,"\\\"",s);
+  gsub(/\n/,"\\n",s); gsub(/\r/,"\\r",s); gsub(/\t/,"\\t",s);
+  gsub(/[\001-\037]/,"",s); return s; }
+FILENAME==exfile { e=$0; sub(/\r$/,"",e); if(e!=""){ ex[++nex]=tolower(e); } next; }
+{
+  link=$0; sub(/\r$/,"",link); if(link=="") next;
+  if(link !~ /^(vless|ss|trojan|hysteria2|hy2|socks4|socks4a|socks5):\/\//) next;
+  hp=index(link,"#"); frag=(hp>0)?substr(link,hp+1):"";
+  name=urldecode(frag); lname=tolower(name);
+  if(!(name in seen)){
+    seen[name]=1; order[++m]=name; nodes[name]=0; q=0;
+    for(i=1;i<=nex;i++){ if(ex[i]!="" && index(lname,ex[i])>0){ q=1; break; } }
+    excl[name]=q;
+  }
+  nodes[name]++;
+}
+END {
+  printf "{\"ok\":true,\"profiles\":[";
+  for(j=1;j<=m;j++){ nm=order[j]; if(j>1)printf ",";
+    printf "{\"name\":\"%s\",\"nodes\":%d,\"excluded\":%s}", jesc(nm), nodes[nm], (excl[nm]?"true":"false"); }
+  printf "]}\n";
+}
+'
+
 err() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
 
 get_url()     { uci -q get "$CFG.config.sub_url"; }
@@ -93,6 +181,16 @@ list_to_json() { # $1 = option name
 
 excludes_json() { list_to_json exclude; }
 
+# exclude patterns as plain lines (for the awk plain-format path)
+excludes_lines() {
+  _acc=""
+  _cb() { _acc="$_acc$1
+"; }
+  config_load "$CFG"
+  config_list_foreach config exclude _cb
+  printf '%s' "$_acc"
+}
+
 # one link per line (manual links)
 manual_links() {
   _acc=""
@@ -103,25 +201,72 @@ manual_links() {
   printf '%s' "$_acc"
 }
 
+# Detect the subscription format and prepare the data for the generators.
+# Sets FORMAT to:
+#   json  — a Happ-style JSON array (parsed by the jq GEN/LIST programs from $TMP)
+#   plain — base64-encoded or raw newline-separated proxy links (decoded to $LINKS)
+detect_format() {
+  # 1) Happ-style JSON array.
+  if jq -e 'type=="array" and length>0' "$TMP" >/dev/null 2>&1; then
+    FORMAT="json"; return 0
+  fi
+  # 2) base64 (standard or url-safe) body whose decoded text is a links list.
+  #    Strip whitespace and normalise url-safe alphabet before decoding. base64
+  #    must exit 0 — a non-zero status means a truncated/garbled body, which we
+  #    must NOT apply as a partial link set.
+  if tr -d '\r\n\t ' < "$TMP" | tr '_-' '/+' | base64 -d > "$LINKS.try" 2>/dev/null \
+     && [ -s "$LINKS.try" ] && grep -qiE "$SCHEME_RE" "$LINKS.try"; then
+    tr -d '\r' < "$LINKS.try" > "$LINKS"; rm -f "$LINKS.try"; FORMAT="plain"; return 0
+  fi
+  rm -f "$LINKS.try"
+  # 3) already-decoded plaintext links list.
+  if grep -qiE "$SCHEME_RE" "$TMP"; then
+    tr -d '\r' < "$TMP" > "$LINKS"; FORMAT="plain"; return 0
+  fi
+  err "response is not a recognised subscription (expected JSON array, base64, or a links list)"
+}
+
 fetch() {
   url="$(get_url)"; [ -n "$url" ] || err "subscription URL is not set"
   wget -q -O "$TMP" --timeout=25 --no-check-certificate -U "$(get_ua)" "$url" \
     || err "failed to download the subscription"
   [ -s "$TMP" ] || err "empty subscription response"
-  jq -e 'type=="array" and length>0' "$TMP" >/dev/null 2>&1 \
-    || err "response does not look like a subscription (expected a JSON array)"
+  # Guard against an oversized (possibly hostile) body filling tmpfs/RAM. A real
+  # subscription is a few KB; 8 MB is far above any legitimate one.
+  [ "$(wc -c < "$TMP")" -le 8388608 ] || err "subscription too large (over 8 MB)"
+  detect_format
+}
+
+# Generate the proxy links (one per line) for the detected format.
+emit_links() {
+  if [ "$FORMAT" = "json" ]; then
+    ex="$(excludes_json)"
+    jq -r --argjson ex "$ex" "$GEN" "$TMP"
+  else
+    excludes_lines > "$EXTMP"
+    awk -v exfile="$EXTMP" "$PLAIN_GEN" "$EXTMP" "$LINKS"
+  fi
+}
+
+# Emit the profile-list JSON (for the UI) for the detected format.
+emit_list() {
+  if [ "$FORMAT" = "json" ]; then
+    ex="$(excludes_json)"
+    jq -c --argjson ex "$ex" "$LIST" "$TMP"
+  else
+    excludes_lines > "$EXTMP"
+    awk -v exfile="$EXTMP" "$PLAIN_LIST" "$EXTMP" "$LINKS"
+  fi
 }
 
 cmd_gen() {
   fetch
-  ex="$(excludes_json)"
-  jq -r --argjson ex "$ex" "$GEN" "$TMP"
+  emit_links
 }
 
 cmd_list() {
   fetch
-  ex="$(excludes_json)"
-  jq -c --argjson ex "$ex" "$LIST" "$TMP"
+  emit_list
 }
 
 # restore /etc/config/podkop from the full backup and reload
@@ -146,13 +291,12 @@ cmd_update() {
   target="$(get_target)"
   linkopt="$(get_linkopt)"
   fetch
-  ex="$(excludes_json)"
-  jq -r --argjson ex "$ex" "$GEN" "$TMP" > /tmp/podkop-sub.sub.lst
-  cnt="$(grep -c '^vless://' /tmp/podkop-sub.sub.lst)"
+  emit_links > /tmp/podkop-sub.sub.lst
+  cnt="$(grep -cE '://' /tmp/podkop-sub.sub.lst)"
   [ "$cnt" -gt 0 ] || err "the subscription produced no links — config left untouched"
 
   manual_links > /tmp/podkop-sub.man.lst
-  mcnt="$(grep -c '^vless://' /tmp/podkop-sub.man.lst)"
+  mcnt="$(grep -cE '://' /tmp/podkop-sub.man.lst)"
 
   # FULL backup of the config file (for rollback)
   mkdir -p "$BACKUP_DIR"
@@ -201,8 +345,13 @@ cmd_result() {
 cmd_status() {
   target="$(get_target)"
   linkopt="$(get_linkopt)"
-  n="$(uci -q get "podkop.$target.$linkopt" | grep -o 'vless://' | wc -l | tr -d ' ')"
-  [ -n "$n" ] || n=0
+  # Count the uci list entries directly (one callback per link). Reading the
+  # space-joined value and grepping for "scheme://" would over-count links whose
+  # #fragment name embeds a URL (e.g. "#https://t.me/chan").
+  n=0
+  _n() { n=$((n+1)); }
+  config_load podkop
+  config_list_foreach "$target" "$linkopt" _n
   has_bak=false; [ -s "$BACKUP" ] && has_bak=true
   printf '{"ok":true,"section":"%s","count":%s,"has_backup":%s}\n' "$target" "$n" "$has_bak"
 }
