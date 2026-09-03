@@ -97,7 +97,21 @@ re-downloading lists) can take longer than the LuCI XHR timeout, `update`
 returns immediately after writing the links and runs the heavy part (reload +
 `sing-box check` + rollback) in the background; the UI polls for the result.
 
-## CLI
+## Troubleshooting: profiles fail with `uci/apply` code 5
+
+Older versions used `uci.apply()` before fetching profiles. With unchanged
+settings, rpcd returns `UBUS_STATUS_NO_DATA` (code 5), so the fetch never starts.
+The page now commits **only `podkop_sub`**, without a global UCI apply or a
+network reload. Loading profiles does not replace the active proxy links.
+
+After upgrading, hard-refresh the page (Ctrl+F5) to replace cached JavaScript.
+To run the dependency-free UI regression tests on a development computer:
+
+```sh
+node --test tests/ui.test.cjs
+```
+
+## CLI commands
 
 The same backend the button uses:
 

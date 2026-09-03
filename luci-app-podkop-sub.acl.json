@@ -8,6 +8,9 @@
       "uci": [ "podkop_sub", "podkop" ]
     },
     "write": {
+      "ubus": {
+        "uci": [ "commit" ]
+      },
       "uci": [ "podkop_sub" ]
     }
   }

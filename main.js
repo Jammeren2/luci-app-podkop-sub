@@ -4,10 +4,21 @@
 'require fs';
 'require uci';
 'require dom';
+'require rpc';
 
 var CFG = 'podkop_sub';
 var BIN = '/usr/bin/podkop-sub';
 var LANG_KEY = 'podkop_sub_lang';
+
+// This is an on-demand helper, not a network service. Commit only its own
+// settings: uci.apply() applies every pending config and fails with ubus code 5
+// when nothing changed (for example, loading the same subscription twice).
+var callCommit = rpc.declare({
+	object: 'uci',
+	method: 'commit',
+	params: [ 'config' ],
+	reject: true
+});
 
 var I18N = {
 	en: {
@@ -118,7 +129,7 @@ return view.extend({
 			uci.set(CFG, 'config', 'sub_url', url);
 			if (man.length) uci.set(CFG, 'config', 'manual_link', man); else uci.unset(CFG, 'config', 'manual_link');
 			if (exc.length) uci.set(CFG, 'config', 'exclude', exc); else uci.unset(CFG, 'config', 'exclude');
-			return uci.save().then(function () { return uci.apply(); });
+			return uci.save().then(function () { return callCommit(CFG); });
 		}
 
 		function refreshStatus() {

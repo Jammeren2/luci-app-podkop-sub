@@ -8,3 +8,15 @@ Thumbs.db
 # local notes / scratch
 _*.sh
 scratch/
+
+# Subscription downloads, credentials and local test artifacts
+decoded.try
+plain.txt
+*.auth
+*.key
+*.pem
+.env
+.env.*
+secrets*
+*.bundle
+*secret-scan*.json
