@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "${1:-}" = '-c' ]; then
+  exec "$REAL_UCI" "$@"
+fi
+exec "$REAL_UCI" -c "$TEST_DIR/config" -t "$TEST_DIR/delta" "$@"

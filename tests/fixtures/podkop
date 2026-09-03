@@ -1,0 +1,4 @@
+#!/bin/sh
+printf '.' >> "$TEST_DIR/reloads"
+sleep "${TEST_RELOAD_DELAY:-0}"
+[ "$(wc -c < "$TEST_DIR/reloads")" -ne "${TEST_FAIL_RELOAD_AT:-0}" ]

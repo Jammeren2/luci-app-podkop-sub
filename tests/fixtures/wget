@@ -1,0 +1,8 @@
+#!/bin/sh
+sleep "${TEST_FETCH_DELAY:-0}"
+[ "${TEST_FETCH_FAIL:-0}" = 0 ] || exit 1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-O' ]; then output="$2"; shift; fi
+  shift
+done
+printf 'trojan://fixture@example.invalid:443#%s\n' "${TEST_NODE_LABEL:-Demo}" > "$output"

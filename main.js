@@ -9,6 +9,7 @@
 var CFG = 'podkop_sub';
 var BIN = '/usr/bin/podkop-sub';
 var LANG_KEY = 'podkop_sub_lang';
+var JOB_KEY = 'podkop_sub_job';
 
 // This is an on-demand helper, not a network service. Commit only its own
 // settings: uci.apply() applies every pending config and fails with ubus code 5
@@ -43,6 +44,16 @@ var I18N = {
 		btn_update: 'Update links in podkop',
 		btn_restore: 'Restore',
 		saved: 'Settings saved.',
+		queued: 'Update queued on the router. You may leave this page; the operation continues in the background.',
+		reconnecting: 'Waiting for the router to respond; services may be restarting. The update will not be submitted again.',
+		wait_expired: 'The final result is not confirmed yet. Check status again; do not submit another update.',
+		check_status: 'Check update status',
+		stage_starting: 'Starting background update…',
+		stage_fetching: 'Downloading subscription…',
+		stage_writing: 'Preparing and saving links…',
+		stage_reloading: 'Podkop is reloading its services. This may take several minutes…',
+		stage_checking: 'Waiting for sing-box to become ready…',
+		stage_rolling_back: 'Restoring the previous configuration…',
 		status_fmt: 'Currently in podkop.%s — %d links',
 		wrote_fmt: 'Wrote %d links (subscription %d, manual %d). podkop is applying, sing-box is restarting…',
 		applied_fmt: 'Done. Applied %d links (subscription %d, manual %d).',
@@ -78,6 +89,16 @@ var I18N = {
 		btn_update: 'Обновить ссылки в podkop',
 		btn_restore: 'Откатить',
 		saved: 'Настройки сохранены.',
+		queued: 'Задание принято роутером. Можно закрыть страницу — операция продолжится в фоне.',
+		reconnecting: 'Ждём ответа роутера: службы могут перезапускаться. Повторно применять ссылки не будем.',
+		wait_expired: 'Итог ещё не подтверждён. Проверьте статус повторно, не запускайте новое применение.',
+		check_status: 'Проверить статус применения',
+		stage_starting: 'Запуск фонового обновления…',
+		stage_fetching: 'Загрузка подписки…',
+		stage_writing: 'Подготовка и сохранение ссылок…',
+		stage_reloading: 'Podkop перезапускает службы. Это может занять несколько минут…',
+		stage_checking: 'Ожидание готовности sing-box…',
+		stage_rolling_back: 'Восстановление предыдущей конфигурации…',
 		status_fmt: 'Сейчас в podkop.%s — %d ссылок',
 		wrote_fmt: 'Записано %d ссылок (из подписки %d, ручных %d). podkop применяет, sing-box перезапускается…',
 		applied_fmt: 'Готово. Применено %d ссылок (из подписки %d, ручных %d).',
@@ -118,9 +139,25 @@ return view.extend({
 	render: function () {
 		var self = this;
 		var root = E('div', { 'class': 'cbi-map' });
+		var applyBusy = false, monitoring = false, activeJob = '';
+		try { activeJob = localStorage.getItem(JOB_KEY) || ''; } catch (e) {}
 
 		function notify(msg, type) { ui.addNotification(null, E('p', {}, msg), type || 'info'); }
 		function statusBoxEl() { return document.getElementById('ps-status'); }
+		function operationText(text) {
+			var box = document.getElementById('ps-operation');
+			if (box) box.textContent = text;
+		}
+		function setBusy(busy) {
+			applyBusy = busy;
+			['ps-save', 'ps-update', 'ps-restore', 'ps-load'].forEach(function (id) {
+				var button = document.getElementById(id); if (button) button.disabled = busy;
+			});
+		}
+		function rememberJob(job) {
+			activeJob = job;
+			try { if (job) localStorage.setItem(JOB_KEY, job); else localStorage.removeItem(JOB_KEY); } catch (e) {}
+		}
 
 		function persist() {
 			var url = (valOf('ps-url', '') || '').trim();
@@ -140,9 +177,10 @@ return view.extend({
 			}).catch(function () {});
 		}
 
-		function doSave() { return persist().then(function () { notify(t('saved'), 'info'); }); }
+		function doSave() { if (applyBusy) return; return persist().then(function () { notify(t('saved'), 'info'); }); }
 
 		function loadProfiles() {
+			if (applyBusy) return;
 			var box = document.getElementById('ps-profiles');
 			dom.content(box, E('em', {}, t('loading')));
 			return persist().then(function () { return fs.exec(BIN, ['list']); }).then(function (r) {
@@ -179,30 +217,72 @@ return view.extend({
 		}
 
 		function sleep(ms) { return new Promise(function (res) { window.setTimeout(res, ms); }); }
-		function pollResult(attempt) {
-			return fs.exec(BIN, ['result']).then(function (r) {
-				var j = null; try { j = JSON.parse(r.stdout || '{}'); } catch (e) {}
-				if (j && j.pending) {
-					if (attempt >= 30) { notify(t('still_applying'), 'warning'); return refreshStatus(); }
-					return sleep(3000).then(function () { return pollResult(attempt + 1); });
+		function pollResult(job, deadline) {
+			if (Date.now() >= deadline) {
+				operationText(t('wait_expired'));
+				return Promise.resolve(); // Unknown is not success. Keep the job and update lock.
+			}
+			return fs.exec(BIN, ['result', job]).then(function (r) {
+				var j = JSON.parse(r.stdout || '{}');
+				if (j.job_id !== job || j.pending || j.unknown || j.idle) {
+					operationText(j.job_id === job && j.pending ? t('stage_' + (j.stage || 'starting')) : t('reconnecting'));
+					return false;
 				}
-				if (j && j.applied) notify(t('applied_fmt').format(j.total, j.from_sub, j.manual), 'info');
-				else if (j && j.rolledback) notify(t('rolled_back') + (j.error || t('singbox_rejected')), 'error');
-				else notify(t('apply_finished'), 'info');
-				return refreshStatus();
+				var msg, type;
+				if (j.ok === true && j.applied) {
+					msg = t('applied_fmt').format(j.total, j.from_sub, j.manual); type = 'info';
+				} else if (j.ok === false) {
+					msg = (j.rolledback ? t('rolled_back') : t('update_error')) + (j.error || t('singbox_rejected')); type = 'error';
+				} else {
+					operationText(t('reconnecting')); return false;
+				}
+				operationText(msg); notify(msg, type);
+				rememberJob(''); setBusy(false);
+				return refreshStatus().then(function () { return true; });
+			}, function () {
+				operationText(t('reconnecting')); return false;
+			}).catch(function () {
+				// Interrupted HTTP responses / partial JSON are recoverable too.
+				operationText(t('reconnecting')); return false;
+			}).then(function (done) {
+				if (!done) return sleep(5000).then(function () { return pollResult(job, deadline); });
 			});
 		}
 
+		function monitorJob() {
+			if (!activeJob || monitoring) return Promise.resolve();
+			setBusy(true); monitoring = true;
+			return pollResult(activeJob, Date.now() + 20 * 60 * 1000).finally(function () { monitoring = false; });
+		}
+
 		function doUpdate() {
-			return persist().then(function () { return fs.exec(BIN, ['update']); }).then(function (r) {
-				var j = null; try { j = JSON.parse(r.stdout || '{}'); } catch (e) {}
-				if (!j || !j.ok) { notify(t('update_error') + ((j && j.error) || (r.stderr || r.stdout || '').slice(0, 300)), 'error'); return; }
-				notify(t('wrote_fmt').format(j.total, j.from_sub, j.manual), 'info');
-				return pollResult(0);
-			}).catch(function (e) { notify(t('error') + e, 'error'); });
+			if (applyBusy) return Promise.resolve();
+			setBusy(true);
+			return persist().then(function () {
+				// Store correlation ID before sending; a lost acknowledgement must
+				// lead to status checks, never a second update or an old success.
+				rememberJob('ui-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+				operationText(t('queued'));
+				return fs.exec(BIN, ['update', activeJob]).then(function (r) {
+					var j = null; try { j = JSON.parse(r.stdout || '{}'); } catch (e) {}
+					if (j && j.ok === false) {
+						notify(t('update_error') + (j.error || ''), 'error');
+						operationText(t('update_error') + (j.error || ''));
+						rememberJob(''); setBusy(false); return;
+					}
+					if (j && j.job_id) rememberJob(j.job_id);
+					return monitorJob();
+				}, function () {
+					operationText(t('reconnecting'));
+					return monitorJob();
+				});
+			}, function (e) {
+				setBusy(false); notify(t('error') + e, 'error');
+			});
 		}
 
 		function doRestore() {
+			if (applyBusy) return;
 			if (!confirm(t('restore_confirm'))) return;
 			return fs.exec(BIN, ['restore']).then(function (r) {
 				var j = null; try { j = JSON.parse(r.stdout || '{}'); } catch (e) {}
@@ -223,6 +303,7 @@ return view.extend({
 				var cur = { url: valOf('ps-url', state.url), manual: valOf('ps-manual', state.manual), excl: valOf('ps-excl', state.excl) };
 				lang = langSel.value; try { localStorage.setItem(LANG_KEY, lang); } catch (e) {}
 				dom.content(root, build(cur));
+				setBusy(applyBusy);
 				refreshStatus();
 			});
 
@@ -254,16 +335,18 @@ return view.extend({
 
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, t('profiles')),
-					E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': ui.createHandlerFn(self, loadProfiles) }, t('load_profiles')),
+					E('button', { 'id': 'ps-load', 'class': 'btn cbi-button cbi-button-action', 'click': ui.createHandlerFn(self, loadProfiles) }, t('load_profiles')),
 					E('div', { 'id': 'ps-profiles', 'style': 'margin-top:6px' }, E('em', {}, t('profiles_placeholder')))
 				]),
 
 				E('div', { 'class': 'cbi-section' }, [
 					E('div', { 'id': 'ps-status', 'style': 'margin:6px 0;font-weight:bold' }, ''),
+					E('div', { 'id': 'ps-operation', 'role': 'status', 'aria-live': 'polite', 'style': 'margin:8px 0' }, ''),
 					E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [
-						E('button', { 'class': 'btn cbi-button cbi-button-save', 'click': ui.createHandlerFn(self, doSave) }, t('btn_save')),
-						E('button', { 'class': 'btn cbi-button cbi-button-apply important', 'click': ui.createHandlerFn(self, doUpdate) }, t('btn_update')),
-						E('button', { 'class': 'btn cbi-button cbi-button-reset', 'click': ui.createHandlerFn(self, doRestore) }, t('btn_restore'))
+						E('button', { 'id': 'ps-save', 'class': 'btn cbi-button cbi-button-save', 'click': ui.createHandlerFn(self, doSave) }, t('btn_save')),
+						E('button', { 'id': 'ps-update', 'class': 'btn cbi-button cbi-button-apply important', 'click': ui.createHandlerFn(self, doUpdate) }, t('btn_update')),
+						E('button', { 'id': 'ps-restore', 'class': 'btn cbi-button cbi-button-reset', 'click': ui.createHandlerFn(self, doRestore) }, t('btn_restore')),
+						E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': ui.createHandlerFn(self, monitorJob) }, t('check_status'))
 					])
 				])
 			];
@@ -276,6 +359,7 @@ return view.extend({
 		};
 		dom.content(root, build(initial));
 		refreshStatus();
+		if (activeJob) monitorJob();
 		return root;
 	},
 

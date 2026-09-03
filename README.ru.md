@@ -1,5 +1,22 @@
 # luci-app-podkop-sub
 
+## Долгое применение и тайм-ауты
+
+Теперь вся операция (загрузка подписки, запись ссылок и перезапуск Podkop)
+выполняется в фоне. Страница сразу получает номер задания и показывает этапы.
+Тайм-аут или временная потеря связи во время перезапуска служб не считаются
+ошибкой применения: проверка статуса повторяется без повторного запуска.
+
+После обновления страницы ожидание сохранённого задания возобновляется.
+Через 20 минут можно продолжить ожидание кнопкой «Проверить статус применения».
+Само задание при этом не отменяется. Параллельное применение блокируется на
+роутере, результат старого задания не считается успехом нового.
+
+После возврата команды перезапуска готовность sing-box проверяется до двух
+минут; при неудаче восстанавливается резервная конфигурация. Проверка backend
+без реальных загрузок и перезапусков: `sh tests/backend.test.sh ./podkop-sub`
+(на OpenWrt). После установки обновите LuCI через Ctrl+F5.
+
 ## Исправление загрузки профилей (`uci/apply`, код 5)
 
 В старой версии перед загрузкой выполнялось глобальное `uci.apply()`.
@@ -103,10 +120,10 @@ Browser ──► podkop-sub update ──► fetch subscription ──► detec
 > Это приложение по умолчанию пишет в `urltest_proxy_links` (настраивается через
 > `link_option`).
 
-Поскольку `podkop reload` (регенерация конфигурации sing-box, перезапуск, иногда
-повторная загрузка списков) может занять больше времени, чем таймаут XHR в LuCI, `update`
-возвращает управление сразу после записи ссылок и выполняет тяжёлую часть (reload +
-`sing-box check` + откат) в фоне; интерфейс опрашивает результат.
+Загрузка подписки, запись ссылок и `podkop reload` могут занять больше времени,
+чем таймаут XHR в LuCI. Поэтому `update` сразу возвращает номер задания, а вся
+операция выполняется в фоне. Интерфейс опрашивает результат именно этого задания
+и повторяет проверки после временных сетевых ошибок.
 
 ## CLI
 
@@ -115,8 +132,9 @@ Browser ──► podkop-sub update ──► fetch subscription ──► detec
 ```sh
 podkop-sub gen      # print generated links (changes nothing)
 podkop-sub list     # JSON: subscription profiles + excluded flag
-podkop-sub update   # write links (fast) and apply in the background
-podkop-sub result   # JSON result of the background apply
+podkop-sub update   # enqueue the complete update; returns job_id immediately
+podkop-sub result   # JSON result of the latest background job
+podkop-sub result JOB_ID # status of a specific job
 podkop-sub status   # current number of links in the section
 podkop-sub restore  # restore podkop config from the last backup
 ```

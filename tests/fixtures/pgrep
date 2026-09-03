@@ -1,0 +1,8 @@
+#!/bin/sh
+if [ "${TEST_NOT_READY_ONCE:-0}" = 1 ]; then
+  if [ ! -f "$TEST_DIR/ready-checked" ]; then
+    : > "$TEST_DIR/ready-checked"
+    exit 1
+  fi
+fi
+exit 0

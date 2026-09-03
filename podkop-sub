@@ -16,7 +16,7 @@
 # Subcommands:
 #   gen     — print the generated links (debug, changes nothing)
 #   list    — JSON: subscription profiles + an "excluded" flag (for the UI)
-#   update  — write links quickly, then apply (reload) in the background
+#   update  — enqueue the entire update; returns immediately with a job ID
 #   result  — JSON result of the background apply (pending/applied/rolledback)
 #   status  — JSON: current number of links in the section
 #   restore — restore podkop config from the last backup
@@ -31,6 +31,32 @@ EXTMP="/tmp/podkop-sub.excl.lst"       # exclude patterns, one per line (plain f
 BACKUP_DIR="/etc/podkop-sub"
 BACKUP="$BACKUP_DIR/podkop.full.bak"   # full backup of /etc/config/podkop
 RESULT="/tmp/podkop-sub.result.json"   # background-apply result (for the UI)
+LOCK="/tmp/podkop-sub.update.lock"
+SELF="/usr/bin/podkop-sub"
+umask 077
+
+# Results are published by rename so polling never observes half-written JSON.
+publish() {
+  printf '%s\n' "$1" > "$RESULT.$$" && mv "$RESULT.$$" "$RESULT"
+}
+
+progress() {
+  publish "$(jq -cn --arg id "$JOB" --arg stage "$1" \
+    '{ok:true,pending:true,job_id:$id,stage:$stage}')"
+}
+
+prepare_temp() {
+  WORK="$(mktemp -d /tmp/podkop-sub.XXXXXX)" || err "cannot create temporary directory"
+  TMP="$WORK/raw"; LINKS="$WORK/links"; EXTMP="$WORK/excludes"
+}
+
+cleanup_temp() {
+  [ -n "$WORK" ] || return 0
+  rm -f "$TMP" "$LINKS" "$LINKS.try" "$EXTMP" "$WORK/sub" "$WORK/manual" "$WORK/podkop"
+  # UCI's private staging files contain proxy credentials too.
+  rm -f "$WORK/delta/podkop"
+  rmdir "$WORK/delta" "$WORK" 2>/dev/null || true
+}
 
 # Subscription format detected by fetch(): "json" (Happ-style array) or
 # "plain" (base64-encoded or raw newline-separated proxy links).
@@ -160,7 +186,12 @@ END {
 }
 '
 
-err() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+err() {
+  message="$(jq -cn --arg id "${JOB:-}" --arg error "$1" '{ok:false,job_id:$id,error:$error}')"
+  [ "$IS_WORKER" = 1 ] && publish "$message"
+  printf '%s\n' "$message"
+  exit 1
+}
 
 get_url()     { uci -q get "$CFG.config.sub_url"; }
 get_target()  { t="$(uci -q get "$CFG.config.target")"; [ -n "$t" ] && echo "$t" || echo "main"; }
@@ -260,11 +291,15 @@ emit_list() {
 }
 
 cmd_gen() {
+  prepare_temp
+  trap cleanup_temp EXIT
   fetch
   emit_links
 }
 
 cmd_list() {
+  prepare_temp
+  trap cleanup_temp EXIT
   fetch
   emit_list
 }
@@ -274,71 +309,143 @@ restore_backup() {
   [ -s "$BACKUP" ] || return 1
   cp "$BACKUP" /etc/config/podkop || return 1
   podkop reload >/dev/null 2>&1
-  return 0
 }
 
 # is the current sing-box config valid and is sing-box running?
 sing_box_ok() {
   cfg="$(uci -q get podkop.settings.config_path)"; [ -n "$cfg" ] || cfg="/etc/sing-box/config.json"
-  if command -v sing-box >/dev/null 2>&1 && [ -f "$cfg" ]; then
-    sing-box check -c "$cfg" >/dev/null 2>&1 || return 1
-  fi
+  command -v sing-box >/dev/null 2>&1 && [ -f "$cfg" ] || return 1
+  sing-box check -c "$cfg" >/dev/null 2>&1 || return 1
   pgrep -f sing-box >/dev/null 2>&1 || return 1
   return 0
 }
 
+valid_job() {
+  case "$1" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
+  [ "${#1}" -le 80 ]
+}
+
 cmd_update() {
+  JOB="${1:-job-$(date +%s)-$$}"
+  valid_job "$JOB" || err "invalid job ID"
+  if jq -e --arg id "$JOB" '.job_id == $id' "$RESULT" >/dev/null 2>&1; then
+    cat "$RESULT"; return # Idempotent retry, including a completed job.
+  fi
+  command -v setsid >/dev/null 2>&1 || err "setsid is required"
+  # Atomic exclusion covers fetch, write, reload, check and rollback.
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    if jq -e '.pending == true' "$RESULT" >/dev/null 2>&1; then
+      jq -c '{ok:true,applying:true,busy:true,job_id,stage}' "$RESULT"
+    else
+      err "an update is starting; check its status before retrying"
+    fi
+    return
+  fi
+  printf '%s\n' "$JOB" > "$LOCK/job"
+  progress starting
+  # Disconnect stdin as well as stdout/stderr from rpcd's exec pipes. The
+  # subscription fetch and UCI writes must not run inside the HTTP request.
+  setsid "$SELF" _update "$JOB" </dev/null >/dev/null 2>&1 &
+  jq -cn --arg id "$JOB" '{ok:true,applying:true,job_id:$id}'
+}
+
+worker_exit() {
+  # Preserve a specific failure already published by err(). Unexpected exits
+  # become explicit failures, never an eternal pending indicator or success.
+  if jq -e '.pending == true' "$RESULT" >/dev/null 2>&1; then
+    publish "$(jq -cn --arg id "$JOB" '{ok:false,job_id:$id,error:"update worker stopped unexpectedly; inspect router status"}')"
+  fi
+  cleanup_temp
+  rm -f "$LOCK/pid" "$LOCK/job"
+  rmdir "$LOCK" 2>/dev/null || true
+}
+
+cmd_worker() {
+  JOB="$1"
+  valid_job "$JOB" || err "invalid job ID"
+  [ "$(cat "$LOCK/job" 2>/dev/null)" = "$JOB" ] || err "update lock is not owned by this job"
+  IS_WORKER=1
+  printf '%s\n' "$$" > "$LOCK/pid"
+  trap worker_exit EXIT
+  trap 'exit 1' HUP INT TERM
+  prepare_temp
   target="$(get_target)"
   linkopt="$(get_linkopt)"
+  progress fetching
   fetch
-  emit_links > /tmp/podkop-sub.sub.lst
-  cnt="$(grep -cE '://' /tmp/podkop-sub.sub.lst)"
+  emit_links > "$WORK/sub" || err "cannot parse the subscription"
+  cnt="$(grep -cE '://' "$WORK/sub")"
   [ "$cnt" -gt 0 ] || err "the subscription produced no links — config left untouched"
 
-  manual_links > /tmp/podkop-sub.man.lst
-  mcnt="$(grep -cE '://' /tmp/podkop-sub.man.lst)"
+  manual_links > "$WORK/manual"
+  mcnt="$(grep -cE '://' "$WORK/manual")"
 
   # FULL backup of the config file (for rollback)
-  mkdir -p "$BACKUP_DIR"
-  cp /etc/config/podkop "$BACKUP" 2>/dev/null
+  mkdir -p "$BACKUP_DIR" || err "cannot create backup directory"
+  cp /etc/config/podkop "$BACKUP" || err "cannot back up podkop; config left untouched"
+
+  progress writing
+  # Build in a private UCI directory. A failed write cannot leave a partially
+  # replaced live list or accidentally commit another LuCI session's changes.
+  cp /etc/config/podkop "$WORK/podkop" || err "cannot stage podkop configuration"
+  mkdir "$WORK/delta" || err "cannot create UCI staging directory"
 
   # apply: manual links first (always present), then the subscription links.
   # Read from a file (not a pipe) so the loop runs in the main shell.
-  uci -q delete "podkop.$target.$linkopt" 2>/dev/null
+  uci -c "$WORK" -t "$WORK/delta" -q delete "podkop.$target.$linkopt" 2>/dev/null
   while IFS= read -r l; do
-    [ -n "$l" ] && uci add_list "podkop.$target.$linkopt=$l"
-  done < /tmp/podkop-sub.man.lst
+    [ -z "$l" ] || uci -c "$WORK" -t "$WORK/delta" add_list "podkop.$target.$linkopt=$l" || err "cannot stage manual links"
+  done < "$WORK/manual"
   while IFS= read -r l; do
-    [ -n "$l" ] && uci add_list "podkop.$target.$linkopt=$l"
-  done < /tmp/podkop-sub.sub.lst
-  uci commit podkop
+    [ -z "$l" ] || uci -c "$WORK" -t "$WORK/delta" add_list "podkop.$target.$linkopt=$l" || err "cannot stage subscription links"
+  done < "$WORK/sub"
+  uci -c "$WORK" -t "$WORK/delta" commit podkop || err "cannot commit staged configuration"
+  cp "$WORK/podkop" "/etc/config/.podkop-sub.$$" || err "cannot install configuration"
+  mv "/etc/config/.podkop-sub.$$" /etc/config/podkop || err "cannot activate configuration"
 
   total=$((cnt + mcnt))
-  # Move the heavy part (podkop reload + check + rollback) to the BACKGROUND so
-  # the UI's HTTP request does not hang until sing-box restarts (XHR timeout).
-  printf '{"pending":true,"from_sub":%s,"manual":%s,"total":%s}\n' "$cnt" "$mcnt" "$total" > "$RESULT"
-  setsid /usr/bin/podkop-sub _apply "$cnt" "$mcnt" "$total" >/dev/null 2>&1 &
-
-  printf '{"ok":true,"applying":true,"from_sub":%s,"manual":%s,"total":%s,"section":"%s"}\n' \
-    "$cnt" "$mcnt" "$total" "$target"
-}
-
-# Background part: reload podkop, validate sing-box, auto-rollback on failure.
-# The result is written to $RESULT and polled by the UI via the result command.
-cmd_apply() {
-  cnt="$1"; mcnt="$2"; total="$3"
+  progress reloading
   podkop reload >/dev/null 2>&1
-  sleep 3
-  if sing_box_ok; then
-    printf '{"ok":true,"applied":true,"from_sub":%s,"manual":%s,"total":%s}\n' \
-      "$cnt" "$mcnt" "$total" > "$RESULT"
+  reload_code=$?
+  progress checking
+  # A successful reload can return before procd has finished bringing sing-box
+  # up. Wait for readiness, not a fixed three-second guess.
+  ready=0
+  if [ "$reload_code" -eq 0 ]; then
+    for attempt in $(seq 1 60); do
+      if sing_box_ok; then ready=1; break; fi
+      sleep 2
+    done
+  fi
+  if [ "$ready" -eq 1 ]; then
+    publish "$(jq -cn --arg id "$JOB" --argjson n "$cnt" --argjson m "$mcnt" --argjson total "$total" \
+      '{ok:true,applied:true,job_id:$id,from_sub:$n,manual:$m,total:$total}')"
   else
-    restore_backup
-    printf '{"ok":false,"rolledback":true,"error":"sing-box rejected the new links — rolled back automatically"}\n' > "$RESULT"
+    progress rolling_back
+    if restore_backup; then
+      publish "$(jq -cn --arg id "$JOB" '{ok:false,rolledback:true,job_id:$id,error:"reload or sing-box readiness failed; previous configuration restored"}')"
+    else
+      err "update failed and rollback could not finish; inspect router status"
+    fi
   fi
 }
 
 cmd_result() {
+  if [ -n "$1" ]; then
+    valid_job "$1" || err "invalid job ID"
+    if ! jq -e --arg id "$1" '.job_id == $id' "$RESULT" >/dev/null 2>&1; then
+      printf '{"unknown":true}\n'; return
+    fi
+  fi
+  if [ -s "$LOCK/pid" ] && jq -e '.pending == true' "$RESULT" >/dev/null 2>&1; then
+    worker_pid="$(cat "$LOCK/pid")"
+    if ! kill -0 "$worker_pid" 2>/dev/null; then
+      # Retain the lock: an orphaned reload child may still be running. Never
+      # automatically start a second writer after an unclean worker exit.
+      jq -c '. + {ok:false,pending:false,error:"update worker disappeared; inspect router before retrying"}' "$RESULT"
+      return
+    fi
+  fi
   if [ -f "$RESULT" ]; then cat "$RESULT"; else printf '{"idle":true}\n'; fi
 }
 
@@ -357,6 +464,8 @@ cmd_status() {
 }
 
 cmd_restore() {
+  mkdir "$LOCK" 2>/dev/null || err "an update is active; wait before restoring"
+  trap 'rmdir "$LOCK" 2>/dev/null' EXIT
   restore_backup || err "no backup, or restore failed"
   printf '{"ok":true,"restored":true}\n'
 }
@@ -364,9 +473,9 @@ cmd_restore() {
 case "${1:-}" in
   gen)     cmd_gen ;;
   list)    cmd_list ;;
-  update)  cmd_update ;;
-  _apply)  cmd_apply "$2" "$3" "$4" ;;
-  result)  cmd_result ;;
+  update)  cmd_update "$2" ;;
+  _update) cmd_worker "$2" ;;
+  result)  cmd_result "$2" ;;
   status)  cmd_status ;;
   restore) cmd_restore ;;
   *) echo "usage: podkop-sub {gen|list|update|result|status|restore}" >&2; exit 2 ;;

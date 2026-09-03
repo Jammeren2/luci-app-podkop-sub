@@ -19,6 +19,9 @@ function harness(options = {}) {
   const notices = [];
   const values = { sub_url: 'https://example.invalid/subscription' };
   const saved = { ...values };
+  const storage = new Map(options.storage || []);
+  let clock = 0, resultIndex = 0;
+  class TestDate extends Date { static now() { return clock; } }
   let root;
 
   function E(tag, attrs = {}, children = []) {
@@ -32,8 +35,10 @@ function harness(options = {}) {
   const context = vm.createContext({
     E,
     document: { getElementById: id => elements.get(id) },
-    localStorage: { getItem: () => 'en' },
-    window: { setTimeout },
+    localStorage: { getItem: key => storage.get(key) || null,
+      setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key) },
+    Date: TestDate,
+    window: { setTimeout: (fn, ms) => { clock += ms; queueMicrotask(fn); } },
     view: { extend: spec => spec },
     dom: { content: (node, children) => { node.children = children; } },
     ui: {
@@ -67,8 +72,18 @@ function harness(options = {}) {
       if (command === 'list') return { stdout: JSON.stringify(options.listResult || {
         ok: true, profiles: [{ name: 'Demo profile', nodes: 2, excluded: false }]
       }) };
-      if (command === 'update') return { stdout: '{"ok":true,"applying":true,"total":2,"from_sub":2,"manual":0}' };
-      if (command === 'result') return { stdout: '{"ok":true,"applied":true,"total":2,"from_sub":2,"manual":0}' };
+      if (command === 'update') {
+        if (options.updateError) throw new Error(options.updateError);
+        return { stdout: JSON.stringify({ ok: true, applying: true, job_id: args[1] }) };
+      }
+      if (command === 'result') {
+        const response = options.results && options.results[resultIndex++];
+        if (response instanceof Error) throw response;
+        if (typeof response === 'string') return { stdout: response };
+        const result = response || (options.foreverPending ? { pending: true } :
+          { ok: true, applied: true, total: 2, from_sub: 2, manual: 0 });
+        return { stdout: JSON.stringify({ job_id: args[1], ...result }) };
+      }
       throw new Error('Unexpected command: ' + command);
     } }
   });
@@ -87,7 +102,7 @@ function harness(options = {}) {
     return null;
   }
 
-  return { calls, values, saved, notices, elements,
+  return { calls, values, saved, notices, elements, storage,
     async click(label) {
       const button = find(root, label);
       assert.ok(button, 'button exists: ' + label);
@@ -154,4 +169,64 @@ test('ACL permits the scoped commit RPC but only this package is writable', () =
   const write = acl['luci-app-podkop-sub'].write;
   assert.deepEqual(write.uci, ['podkop_sub']);
   assert.deepEqual(write.ubus.uci, ['commit']);
+});
+
+test('lost update acknowledgement polls its job without submitting it twice', async () => {
+  const h = harness({ updateError: 'XHR request timed out' });
+  await h.click('Update links in podkop');
+  assert.equal(h.calls.filter(c => c === 'exec:update').length, 1);
+  assert.match(h.elements.get('ps-operation').textContent, /Done. Applied 2 links/);
+  assert.ok(!h.notices.some(n => n.type === 'error'));
+});
+
+test('polling survives temporary network failures, partial JSON and long reloads', async () => {
+  const h = harness({ results: [new Error('XHR request timed out'), '{',
+    ...Array.from({ length: 40 }, () => ({ pending: true, stage: 'reloading' }))] });
+  await h.click('Update links in podkop');
+  assert.ok(h.calls.filter(c => c === 'exec:result').length > 40);
+  assert.equal(h.calls.filter(c => c === 'exec:update').length, 1);
+  assert.match(h.elements.get('ps-operation').textContent, /Done. Applied/);
+});
+
+test('an old success or idle result cannot complete a different job', async () => {
+  const h = harness({ results: [{ job_id: 'old-job', ok: true, applied: true, total: 999 },
+    { idle: true }, { unknown: true }, { pending: true, stage: 'writing' }] });
+  await h.click('Update links in podkop');
+  assert.equal(h.calls.filter(c => c === 'exec:result').length, 5);
+  assert.ok(!h.notices.some(n => JSON.stringify(n).includes('999')));
+});
+
+test('double-click cannot start concurrent updates', async () => {
+  const h = harness();
+  const first = h.click('Update links in podkop');
+  await h.click('Update links in podkop');
+  await first;
+  assert.equal(h.calls.filter(c => c === 'exec:update').length, 1);
+});
+
+test('real worker failure is displayed and releases UI controls', async () => {
+  const h = harness({ results: [{ ok: false, error: 'subscription unavailable' }] });
+  await h.click('Update links in podkop');
+  assert.match(h.elements.get('ps-operation').textContent, /subscription unavailable/);
+  assert.equal(h.elements.get('ps-update').disabled, false);
+  assert.equal(h.storage.has('podkop_sub_job'), false);
+});
+
+test('monitor deadline preserves an uncertain job; status checks never resubmit', async () => {
+  const h = harness({ foreverPending: true });
+  await h.click('Update links in podkop');
+  assert.match(h.elements.get('ps-operation').textContent, /not confirmed/);
+  assert.equal(h.elements.get('ps-update').disabled, true);
+  assert.ok(h.storage.has('podkop_sub_job'));
+  await h.click('Check update status');
+  assert.equal(h.calls.filter(c => c === 'exec:update').length, 1);
+  assert.ok(!h.notices.some(n => /Done/.test(JSON.stringify(n))));
+});
+
+test('reopening the page resumes a stored job without another update', async () => {
+  const h = harness({ storage: [['podkop_sub_job', 'ui-resumed']] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.calls.includes('exec:result'));
+  assert.ok(!h.calls.includes('exec:update'));
+  assert.match(h.elements.get('ps-operation').textContent, /Done. Applied/);
 });

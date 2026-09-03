@@ -92,10 +92,21 @@ Browser ──► podkop-sub update ──► fetch subscription ──► detec
 > This app writes to `urltest_proxy_links` by default (configurable via
 > `link_option`).
 
-Because `podkop reload` (regenerating the sing-box config, restarting, sometimes
-re-downloading lists) can take longer than the LuCI XHR timeout, `update`
-returns immediately after writing the links and runs the heavy part (reload +
-`sing-box check` + rollback) in the background; the UI polls for the result.
+Because fetching, saving many links and `podkop reload` can exceed the LuCI XHR
+timeout, **the entire update runs in a detached worker**. `update` immediately
+returns a job ID, before fetching or writing anything. The UI shows the current
+phase (fetching, writing, reloading, checking or rolling back), retries temporary
+RPC/network failures and resumes a remembered job after reopening the page.
+
+A lock prevents simultaneous updates/restores; a repeated request with the same
+job ID does not start another update. Polling only accepts the matching job's
+result. A lost acknowledgement, idle state or old result is never reported as
+success. After 20 minutes of monitoring, use **Check update status** to keep
+waiting; the worker is not cancelled and no update is automatically resubmitted.
+
+Once reload returns, the worker waits up to two minutes for sing-box readiness
+before rolling back. Subscription errors leave the active config untouched;
+links are prepared in an isolated UCI directory before replacing the live file.
 
 ## Troubleshooting: profiles fail with `uci/apply` code 5
 
@@ -111,6 +122,13 @@ To run the dependency-free UI regression tests on a development computer:
 node --test tests/ui.test.cjs
 ```
 
+On an OpenWrt development router, the backend tests use isolated temporary
+configs and fake download/reload commands (no real services or subscription):
+
+```sh
+sh tests/backend.test.sh ./podkop-sub
+```
+
 ## CLI commands
 
 The same backend the button uses:
@@ -118,8 +136,9 @@ The same backend the button uses:
 ```sh
 podkop-sub gen      # print generated links (changes nothing)
 podkop-sub list     # JSON: subscription profiles + excluded flag
-podkop-sub update   # write links (fast) and apply in the background
-podkop-sub result   # JSON result of the background apply
+podkop-sub update   # enqueue fetch + write + reload; returns job_id immediately
+podkop-sub result   # JSON result of the latest background job
+podkop-sub result JOB_ID # check one job; unrelated results return unknown
 podkop-sub status   # current number of links in the section
 podkop-sub restore  # restore podkop config from the last backup
 ```
